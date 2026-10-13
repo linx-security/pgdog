@@ -30,6 +30,13 @@ impl<'a> LbRequest<'a> {
         }
     }
 
+    /// The same request, counted by the pool as a read or a write.
+    pub(crate) fn with_read(&self, read: bool) -> Self {
+        let mut request = self.clone();
+        request.request.read = read;
+        request
+    }
+
     /// Create a request for a client before a query route is available.
     pub(crate) fn unrouted(id: FrontendPid) -> Self {
         Self {
