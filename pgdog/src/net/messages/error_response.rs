@@ -62,8 +62,8 @@ impl ErrorResponse {
         }
     }
 
-    /// Verification capacity was exhausted before the credential could
-    /// be judged. Distinguishable from [`ErrorResponse::auth`] on
+    /// The credential couldn't be judged (verification capacity
+    /// exhausted, or the verifier unreachable). Distinguishable from [`ErrorResponse::auth`] on
     /// purpose: retrying is the right response, and 53300
     /// (too_many_connections) is a state drivers already retry on.
     pub(crate) fn auth_overloaded(user: &str, database: &str) -> ErrorResponse {
@@ -71,7 +71,7 @@ impl ErrorResponse {
             severity: "FATAL".into(),
             code: "53300".into(),
             message: format!(
-                "too many concurrent authentication requests for user \"{}\" and database \"{}\", retry",
+                "authentication for user \"{}\" and database \"{}\" could not be completed, retry",
                 user, database
             ),
             ..Default::default()
