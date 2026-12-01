@@ -149,6 +149,32 @@ async fn test_sts_auth_overload_returns_capacity_error() {
     assert!(failure_count("sts_verification_overloaded") > before);
 }
 
+/// When STS couldn't judge the token (transport failure), the client
+/// gets the retryable 53300, not the uniform credential error, and the
+/// failure counts as `sts_unavailable`, not as a rejection.
+#[tokio::test]
+async fn test_sts_auth_unavailable_returns_retryable_error() {
+    use crate::auth::sts::StsAuthError;
+    use crate::stats::client_auth::failure_count;
+
+    // Seeded straight into the cache: verification no longer caches
+    // transient failures, but this drives the client mapping without
+    // a network round-trip.
+    let token = "sts-unreachable-for-this-token";
+    StsTokenCache::global().insert_negative(
+        token,
+        StsAuthError::RequestFailed("error sending request".into()),
+    );
+    let before = failure_count("sts_unavailable");
+
+    let mut client = login_sts(token).await;
+    let error = ErrorResponse::try_from(client.read().await).unwrap();
+    assert_eq!(error.code, "53300");
+    client.join().await;
+
+    assert!(failure_count("sts_unavailable") > before);
+}
+
 /// A token already verified against STS (seeded into the process-wide
 /// cache) authenticates the client. This exercises the full handshake
 /// wiring without a live STS endpoint.

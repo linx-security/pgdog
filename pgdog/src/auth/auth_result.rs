@@ -29,6 +29,9 @@ pub(crate) enum AuthResult {
     /// STS verification capacity stayed exhausted for the whole bounded
     /// wait; the credential was never judged.
     StsVerificationOverloaded,
+    /// STS couldn't be reached or gave no usable answer; the credential
+    /// was never judged.
+    StsUnavailable,
 }
 
 impl AuthResult {
@@ -53,6 +56,7 @@ impl AuthResult {
             Self::NoPasswordMessage => "no_password_message",
             Self::NoStsToken => "sts_token_rejected",
             Self::StsVerificationOverloaded => "sts_verification_overloaded",
+            Self::StsUnavailable => "sts_unavailable",
         }
     }
 }
@@ -89,6 +93,7 @@ impl Display for AuthResult {
             Self::StsVerificationOverloaded => {
                 write!(f, "STS verification capacity exhausted")
             }
+            Self::StsUnavailable => write!(f, "STS unavailable, token not verified"),
         }
     }
 }
@@ -106,6 +111,15 @@ mod tests {
         // in wrong passwords, even though both look identical to clients.
         assert_eq!(result.reason(), "sts_token_rejected");
         assert_ne!(result.reason(), AuthResult::NoPasswordMatch.reason());
+    }
+
+    #[test]
+    fn sts_unavailable_is_an_error_with_its_own_metric_reason() {
+        let result = AuthResult::StsUnavailable;
+
+        assert!(!result.is_ok());
+        assert_eq!(result.reason(), "sts_unavailable");
+        assert_ne!(result.reason(), AuthResult::NoStsToken.reason());
     }
 
     #[test]

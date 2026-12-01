@@ -8,6 +8,8 @@
 //! already-verified tokens.
 
 use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::iter::successors;
 use std::time::{Duration, SystemTime};
 
 use aws_lc_rs::digest;
@@ -168,6 +170,19 @@ pub(crate) enum StsAuthError {
     /// a load condition, not a judgment of the credential.
     #[error("timed out waiting for an STS verification slot")]
     TooManyVerifications,
+}
+
+impl StsAuthError {
+    /// STS never judged the token: the request didn't complete, STS
+    /// failed on its side, or its answer was unusable. Retryable, and
+    /// never a verdict on the credential.
+    pub(crate) fn is_transient(&self) -> bool {
+        match self {
+            Self::RequestFailed(_) | Self::InvalidResponse(_) => true,
+            Self::StsRejected(status) => *status >= 500,
+            _ => false,
+        }
+    }
 }
 
 /// A presigned STS URL that passed offline validation and is ready to be
@@ -424,8 +439,9 @@ pub(crate) async fn verify(
 }
 
 /// Turn the outcome of the STS round-trip into an authorization decision,
-/// updating the caches: failures (transport, rejection, bad response,
-/// disallowed ARN) are negatively cached; only a verified, authorized
+/// updating the caches: verdicts (rejection, disallowed ARN) are
+/// negatively cached; transient failures are not, so the next attempt
+/// with the same token reaches STS again. Only a verified, authorized
 /// identity is positively cached.
 fn finish_verification(
     password: &str,
@@ -438,7 +454,9 @@ fn finish_verification(
     let arn = match arn {
         Ok(arn) => arn,
         Err(err) => {
-            cache.insert_negative(password, err.clone());
+            if !err.is_transient() {
+                cache.insert_negative(password, err.clone());
+            }
             return Err(err);
         }
     };
@@ -480,6 +498,16 @@ fn http_client() -> Result<reqwest::Client, StsAuthError> {
         .map_err(|err| StsAuthError::RequestFailed(err.to_string()))
 }
 
+/// The error with its whole source chain, minus the request URL (the
+/// token). The top level alone ("error sending request") hides the cause.
+fn error_chain(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    successors(Some(&err as &dyn StdError), |err| (*err).source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
 /// Execute the `GetCallerIdentity` request for a prechecked token and
 /// return the caller ARN.
 async fn execute(
@@ -505,13 +533,29 @@ async fn execute_url(
     // stripped with `without_url()` before the error is surfaced.
     let token_sha256 = token_fingerprint(url.as_str());
 
-    let mut response = client
-        .get(url)
-        .header(SERVER_ID_HEADER, server_id)
-        .header(ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|err| StsAuthError::RequestFailed(err.without_url().to_string()))?;
+    let send = || {
+        client
+            .get(url.clone())
+            .header(SERVER_ID_HEADER, server_id)
+            .header(ACCEPT, "application/json")
+            .send()
+    };
+
+    // One retry for a request that failed fast (reset, refused, closed
+    // pooled connection): GetCallerIdentity is idempotent and the
+    // presigned URL stays valid. A timeout already spent the budget.
+    let mut response = match send().await {
+        Err(err) if !err.is_timeout() => {
+            warn!(
+                token_sha256,
+                error = error_chain(err),
+                "STS request failed, retrying once"
+            );
+            send().await
+        }
+        result => result,
+    }
+    .map_err(|err| StsAuthError::RequestFailed(error_chain(err)))?;
 
     let status = response.status();
     if status != StatusCode::OK {
@@ -529,7 +573,7 @@ async fn execute_url(
         let chunk = response
             .chunk()
             .await
-            .map_err(|err| StsAuthError::RequestFailed(err.without_url().to_string()))?;
+            .map_err(|err| StsAuthError::RequestFailed(error_chain(err)))?;
         let Some(chunk) = chunk else { break };
         if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
             return Err(StsAuthError::InvalidResponse(
@@ -1339,6 +1383,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_url_retries_once_after_dropped_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        setup_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let arn = "arn:aws:sts::123456789012:assumed-role/some-role/session";
+        let body = caller_identity_json(arn);
+
+        // First connection is dropped without a response (a reset pooled
+        // connection); the second gets a real answer.
+        let server = tokio::spawn(async move {
+            drop(listener.accept().await.unwrap());
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = http_client().unwrap();
+        assert_eq!(
+            execute_url(&client, url, "pgdog-example").await.unwrap(),
+            arn
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn execute_url_maps_connect_error_to_request_failed() {
         setup_tls();
         // Port 1 on loopback is closed: the request can't be completed.
@@ -1620,6 +1697,34 @@ mod tests {
             Some(StsAuthError::StsRejected(403))
         );
         assert!(cache.get("rejected-token", "pgdog-example").is_none());
+    }
+
+    #[test]
+    fn finish_verification_transient_failure_is_not_negatively_cached() {
+        let cache = cache();
+        let expires_at = SystemTime::now() + Duration::from_secs(60);
+
+        // STS never judged these: the next login with the same token
+        // must reach STS again instead of replaying the failure.
+        for err in [
+            StsAuthError::RequestFailed("error sending request".into()),
+            StsAuthError::InvalidResponse("not json".into()),
+            StsAuthError::StsRejected(503),
+        ] {
+            assert!(err.is_transient(), "{err:?}");
+            let got = finish_verification(
+                "unjudged-token",
+                Err(err.clone()),
+                expires_at,
+                "pgdog-example",
+                &[ALLOWED_ROLE.into()],
+                &cache,
+            )
+            .unwrap_err();
+            assert_eq!(got, err);
+            assert_eq!(cache.get_negative("unjudged-token"), None);
+        }
+        assert!(!StsAuthError::StsRejected(403).is_transient());
     }
 
     #[test]
