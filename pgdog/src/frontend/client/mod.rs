@@ -294,6 +294,11 @@ impl Client {
                     warn!(r#"user "{}" STS verification capacity exhausted"#, user);
                     AuthResult::StsVerificationOverloaded
                 }
+                Err(err) if err.is_transient() => {
+                    // Not a verdict on the token either: STS never judged it.
+                    warn!(r#"user "{}" STS unavailable: {}"#, user, err);
+                    AuthResult::StsUnavailable
+                }
                 Err(err) => {
                     // `err` never contains the token itself.
                     warn!(r#"user "{}" STS token verification failed: {}"#, user, err);
@@ -447,9 +452,12 @@ impl Client {
             }
             // Credential verdicts share one uniform error so the outcome
             // leaks nothing about which check failed. Overload is not a
-            // verdict: the client gets a retryable capacity error instead
-            // of "wrong password".
-            let error = if matches!(auth_result, AuthResult::StsVerificationOverloaded) {
+            // verdict, nor is STS being unavailable: the client gets a
+            // retryable error instead of "wrong password".
+            let error = if matches!(
+                auth_result,
+                AuthResult::StsVerificationOverloaded | AuthResult::StsUnavailable
+            ) {
                 ErrorResponse::auth_overloaded(user, &database)
             } else {
                 ErrorResponse::auth(user, &database)
