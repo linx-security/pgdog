@@ -4,6 +4,115 @@ PgDog is released weekly, on Thursdays. Each release includes tagged Docker imag
 
 For the [Enterprise edition](https://docs.pgdog.dev/enterprise_edition/), see [CHANGELOG-ENTERPRISE.md](CHANGELOG-ENTERPRISE.md).
 
+### v0.1.66
+
+| Application | Docker image                     |
+| ----------- | -------------------------------- |
+| PgDog       | `ghcr.io/pgdogdev/pgdog:v0.1.66` |
+
+#### Performance
+
+- Cross-shard CTEs and subqueries use `unnest` now for passing data between shards @jkaczman
+- More consistent microbenchmarks by using fixed random number generation @jkaczman
+- Faster parsing of `CommandComplete` messages @jkaczman
+- Session parameters are checked faster per request @jkaczman
+- More allocator and CPU instructions optimizations @jkaczman
+- Skip running regex on queries that don't start with comments and which are not needed for session control when query parse is off @jkaczman
+- Use binary encoding for passing data in cross-shard queries @jkaczman
+- Remove unused dependencies from build @meskill
+
+#### Bug fixes
+
+- Resharding cutover would ignore errors if connected to the control plane @meskill
+- Multiple cross-shard subqueries located in the `WHERE` clause would mix results @jkaczman
+- Passthrough auth had a race condition which could return wrong password error to a small percentage of clients on pooler startup @levkk
+- Schema sharding would incorrectly parse `search_path` session variable if it contained only one schema, e.g., `customer_b`. @tahsintunan
+- LSN monitor used very expensive `pg_control_checkpoint` on Aurora and ignored its return value anyway @levkk
+- Cross-shard key update would return an extra `ReadyForQuery` message if the transaction failed @scottjacobsen
+- Alias columns in CTEs should not be used for shard routing @jkaczman
+- Correctly handle subqueries that return only constants @jkaczman
+- Load balancer would unfairly distribute load in round robin mode if a host was banned @meskill
+
+#### Features
+
+- Add support for `bool_and`, `bool_or`, `every`, `bit_and`, and `bit_or` cross-shard aggregate functions @murex971
+- Correctly handle `SET ROLE` and `SET SESSION AUTHORIZATION` in transaction mode @murex971
+- Make more schema objects creation idempotent by using `CREATE IF NOT EXISTS` during schema sync @meskill
+- Support all Postgres built-in data types in cross-shard subqueries @jkaczman
+- Support `ARRAY` data type in subqueries @jkaczman
+- Support integer arithmetic in cross-shard `LIMIT` and `OFFSET` clauses @murex971
+- Handle column aliases in cross-shard `SELECT` statements combined with aggregates and `HAVING` clause @murex971
+
+### v0.1.65
+
+| Application | Docker image                     |
+| ----------- | -------------------------------- |
+| PgDog       | `ghcr.io/pgdogdev/pgdog:v0.1.65` |
+
+#### Peformance
+
+- More performance improvements in the hot path, reducing memory allocations, CPU instructions, and mutex contention required to serve a query @jkaczman
+- Use `unnest()` in cross-shard subqueries instead of injecting raw values, producing a massive improvement in performance @jkaczman
+
+#### Features
+
+- Cross-shard `GROUP BY` now supports aggregation on columns not specified in the `SELECT` clause @murex971
+- Add support for cross-shard CTEs @jkaczman
+- Add support for derived tables in subqueries @jkaczman
+- Add support for cross-shard `GROUP BY` with `HAVING` clause @murex971
+- Add support for moving individual tables with logical replication. This is useful for using it for other purposes than resharding. @murex971
+- Add support for `NULLS FIRST` and `NULLS LAST` in cross-shard `ORDER BY` @murex971
+
+#### Bugs
+
+- Cross-shard `GROUP BY` without an aggregate function would return incorrect results @murex971
+- Passthrough auth token cache would keep expired entries blocking their re-use if their expiration time wasn't correctly calculated @daryllimyt
+- `read_write_split = "prefer_primary"` would route reads to a missing primary on read-only clusters @eidam
+- `RESET` statements & `DateStyle` parameter were incorrectly handled in some edge cases @meskill
+- Replica lag ban was using uninitialized stats, causing a race condition during pool initialization
+- `INSERT [...] SELECT` would route rows incorrectly if the configuration didn't have matching shards for all rows in the `SELECT` statement @jkaczman
+- Empty query would not be accepted in a failed transaction if the query parser was disabled
+- Return an error when aggregate functions would overflow; this would cause a panic before @murex971
+- Query cancellation wouldn't wait for Postgres to ack the request, causing it to occasionally fail @andersondario
+- Aurora detection query in the LSN monitor would cause unnecessary error noise in community PG @eidam
+- Cross-shard `GROUP BY` would incorrectly apply `LIMIT` and `OFFSET` prior to aggregation in the proxy @murex971
+
+### v0.1.64
+
+| Application | Docker image                     |
+| ----------- | -------------------------------- |
+| PgDog       | `ghcr.io/pgdogdev/pgdog:v0.1.64` |
+
+#### Performance
+
+- Use PGO for release builds improving x86 performance by 5% and ARM64 by 30%
+
+#### Bug fixes
+
+- Two-phase commit in auto mode would not commit correctly with multi-tuple INSERT statements
+- Empty query (`;`) used by Rails for health checking a connection would be blocked inside a failed transaction
+- Query cancellation would leak between connections if the query finished on its own before the cancellation request was processed by Postgres
+- Primary key discovery wouldn't work for read-only users which would cause automatic primary key injection to break in sharded deployments if the read user was used to fetch the database schema (race condition)
+- UNLISTEN * wouldn't do anything, it now correctly unsubscribes the client from all channel notifications
+- Fast, consecutive RELOADs could propagate "pool is offline" to connected clients
+- Replica lag formula would break if user changed the `timezone` session parameter; this is because the replica lag monitor re-uses connections from the user pool & and we don't (intentionally) reset parameters on connection checkin. All time functions in the replica lag query now use `AT TIME ZONE 'UTC'`
+- `read_write_split = "exclude_primary"` was allowing reads on primary if no replicas were available
+- Inject `Describe` into extended protocol used in cross-shard queries and use the returned `RowDescription` to decode rows when performing cross-shard aggregation; this avoids data type mismatches during resharding when we automatically upgrade `integer` columns to `bigint`
+
+#### Features
+
+- Correctly handle `count(*)::numeric` type cast in cross-shard SELECT
+- Filter replicas from the load balancer using their last known LSN by providing the LSN as part of a query comment, e.g., `/* pgdog_lsn: 0/0 */ SELECT [...]`
+- Add `read_write_split` setting to users in `users.toml`
+- Partial support for `HAVING` clause in aggregates
+- Support sorting/aggregating on `inet`, `money` and `cidr` data types
+
+#### Security
+
+- Added snakeoil certs back into the Docker image. Don't use them in prod, but they are useful for testing. Security scanners flag those; just ignore it.
+
+**Full Changelog**: https://github.com/pgdogdev/pgdog/compare/v0.1.63...v0.1.64
+
 ### v0.1.63
 
 | Application | Docker image                     |

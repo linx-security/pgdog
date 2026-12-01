@@ -15,16 +15,31 @@ async fn test_unsupported_aggregation_keeps_connection_usable() {
 
     for (query, expected_error) in [
         (
-            "SELECT count(DISTINCT value) FROM sharded",
-            "unsupported aggregation count: count(DISTINCT ...) is not yet supported",
+            "SELECT variance(DISTINCT length(value)) FROM sharded",
+            "unsupported aggregation var_samp: var_samp(DISTINCT ...) is not yet supported",
         ),
         (
-            "SELECT count(*) FROM sharded HAVING count(*) + 1 > 0",
-            "cross-shard HAVING is unsupported: aggregates would be filtered on each shard before merging",
+            // The cast must not hide DISTINCT and let per-shard results be merged.
+            "SELECT variance(DISTINCT length(value))::int FROM sharded",
+            "unsupported aggregation var_samp: var_samp(DISTINCT ...) is not yet supported",
         ),
         (
-            "SELECT value FROM sharded GROUP BY value ORDER BY count(*)",
+            "SELECT count(*) FROM sharded HAVING count(*) > 0 LIMIT (SELECT 1)",
+            "cross-shard HAVING is unsupported: \
+             LIMIT and OFFSET must be integer arithmetic over literals and parameters",
+        ),
+        (
+            "SELECT count(*) FROM sharded HAVING string_agg(id::text, ',') <> ''",
+            "unsupported aggregation string_agg: string_agg() is not yet supported",
+        ),
+        (
+            "SELECT value FROM sharded GROUP BY value ORDER BY count(*) + 1",
             "ORDER BY an expression with an aggregate or DISTINCT is not supported across shards",
+        ),
+        (
+            "SELECT value, count(*) FROM sharded GROUP BY value ORDER BY 2 \
+             FETCH FIRST 1 ROWS WITH TIES",
+            "cross-shard GROUP BY is unsupported: FETCH FIRST WITH TIES is unsupported",
         ),
     ] {
         for begin in [None, Some("BEGIN"), Some("BEGIN READ ONLY")] {
@@ -92,9 +107,12 @@ async fn test_unsupported_aggregation_keeps_connection_usable() {
                     );
                 }
 
-                // Each shard returns a count row, exercising aggregation again without fixtures.
+                // Each shard returns a count row, exercising aggregation and
+                // the merged HAVING filter without fixtures.
                 client
-                    .send(Query::new("SELECT count(*) FROM sharded WHERE false"))
+                    .send(Query::new(
+                        "SELECT count(*) FROM sharded WHERE false HAVING count(*) + 1 > 0",
+                    ))
                     .await;
                 expect_message!(client.read().await, RowDescription);
                 let row = expect_message!(client.read().await, DataRow);

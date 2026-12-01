@@ -1,4 +1,5 @@
 //! Logical-replication background task.
+#![allow(clippy::large_futures)]
 
 use std::marker::PhantomData;
 use std::pin::pin;
@@ -6,9 +7,9 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use futures::future::{FusedFuture, FutureExt};
+use futures::future::{FusedFuture, FutureExt, TryFutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
-use tokio::select;
+use tokio::{select, try_join};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -23,6 +24,7 @@ use crate::backend::replication::logical::publisher::replication_stream::{
 };
 use crate::backend::replication::logical::publisher::{Lsn, Permanent, ReplicationSlot, Table};
 use crate::backend::replication::logical::resharding_state::ReshardingState;
+use crate::backend::replication::logical::run::ReshardingCommand;
 use crate::backend::replication::logical::subscriber::replication_origin::ReplicationOrigin;
 use crate::backend::schema::sync::SchemaSyncError;
 use crate::backend::{
@@ -36,19 +38,31 @@ use pgdog_config::resharding::PostDataValidationStage;
 use pgdog_stats::{
     Databases, MissedRows, ReplicationClusterDefinition, ReplicationClusterStatus,
     ReplicationCutoverReason, ReplicationDefinition, ReplicationShardDefinition,
-    ReplicationShardStatus, ReplicationStatus, ReshardingDirection, TaskDefinition,
+    ReplicationShardStatus, ReplicationStatus, ReshardingDirection, ReshardingId, TaskDefinition,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
+
+/// When a replication cuts over to the destination.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CutoverMode {
+    /// Wait for an operator `CUTOVER`.
+    #[default]
+    Manual,
+    /// Cut over once the destination has caught up.
+    Auto,
+    /// Never cut over; replicate until the task is stopped. A cutover swaps
+    /// whole databases, which is wrong when moving a single table.
+    Disabled,
+}
 
 #[derive(Debug, bon::Builder)]
 pub(crate) struct ReplicationTask {
-    pub(crate) state: ReshardingState,
-    /// Cut over automatically once the destination has caught up, instead
-    /// of waiting for an operator `CUTOVER`.
+    state: ReshardingState,
     #[builder(default)]
-    pub(crate) auto_cutover: bool,
-    pub(crate) schema_sync: SchemaSyncBuilder,
-    pub(crate) validate: bool,
+    cutover: CutoverMode,
+    schema_sync: SchemaSyncBuilder,
+    validate: bool,
+    resumed: Option<ReshardingId>,
 }
 
 /// Executes the whole replication process. It runs a replication until a cutover,
@@ -74,7 +88,9 @@ impl Task for ReplicationTask {
     fn definition(&self) -> impl Into<TaskDefinition> {
         ReplicationDefinition {
             databases: self.state.databases(),
-            auto_cutover: self.auto_cutover,
+            auto_cutover: self.cutover == CutoverMode::Auto,
+            cleanup_on_cancel: self.state.cleanup_on_cancel(),
+            resumed: self.resumed,
         }
     }
 
@@ -119,7 +135,7 @@ impl ReplicationTask {
 struct Replication<T> {
     state: ReshardingState,
     schema_sync: SchemaSyncBuilder,
-    auto_cutover: bool,
+    cutover: CutoverMode,
     validation_stage: PostDataValidationStage,
     maintenance: MaintenanceMode,
     _task: PhantomData<fn() -> T>,
@@ -129,9 +145,10 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
     fn new(task: ReplicationTask) -> Self {
         let ReplicationTask {
             state,
-            auto_cutover,
+            cutover,
             schema_sync,
             validate,
+            resumed: _,
         } = task;
         let validation_stage = if validate {
             config().config.resharding.post_data_validation
@@ -142,7 +159,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         Self {
             state,
             schema_sync,
-            auto_cutover,
+            cutover,
             validation_stage,
             maintenance: MaintenanceMode::new(),
             _task: PhantomData,
@@ -156,24 +173,31 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
     /// and the operator ended the rollback window. The same signal during a
     /// forward phase returns [`Error::ReplicationAborted`].
     async fn run(mut self, ctx: &TaskContext<T>) -> Result<(), Error> {
+        let cancel = ctx.cancellation_token();
+        if !self.state.has_run() {
+            let command = ReshardingCommand::Replicate {
+                auto_cutover: self.cutover == CutoverMode::Auto,
+            };
+            self.state.open_run(command, ctx.root_id()).await?;
+        }
         let state = self.state.clone();
-        let result = self.replicate_loop(ctx, self.auto_cutover).await;
-        self.resume_traffic();
+        let result = self.replicate_loop(ctx, self.cutover).await;
+        self.resume_traffic().await;
 
-        let cancelled = ctx.cancellation_token().is_cancelled();
+        let cancelled = cancel.is_cancelled();
         let stopped_in_rollback_window = cancelled
             && self.state.direction() == ReshardingDirection::Reverse
             && matches!(result, Err(Error::ReplicationAborted));
         let completed = result.is_ok() || stopped_in_rollback_window;
 
         let cleanup = if completed {
-            state.drop_slots().await
+            state.complete_run().await
         } else {
-            state.drop_slots_if_owned().await
+            state.cancel_run().await
         };
 
         if let Err(err) = cleanup {
-            warn!("failed to clean up replication slots: {err}");
+            warn!("failed to clean up the resharding run: {err}");
         }
 
         if stopped_in_rollback_window {
@@ -193,19 +217,15 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
     async fn replicate_loop(
         &mut self,
         ctx: &TaskContext<T>,
-        auto_cutover: bool,
+        cutover: CutoverMode,
     ) -> Result<(), Error> {
         info!(
-            "[replication] starting {}, auto_cutover={auto_cutover}, post_data_validation={}",
+            "[replication] starting {}, cutover={cutover:?}, post_data_validation={}",
             self.state.databases(),
             self.validation_stage
         );
-        self.replicate_until_cutover(
-            ctx,
-            auto_cutover,
-            PostDataValidationStage::DuringReplication,
-        )
-        .await?;
+        self.replicate_until_cutover(ctx, cutover, PostDataValidationStage::DuringReplication)
+            .await?;
         self.sync_schema(
             ctx,
             self.schema_sync
@@ -222,8 +242,12 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         loop {
             self.cutover(ctx).await?;
             self.state.flip_direction();
-            self.replicate_until_cutover(ctx, false, PostDataValidationStage::AfterCutover)
-                .await?;
+            self.replicate_until_cutover(
+                ctx,
+                CutoverMode::Manual,
+                PostDataValidationStage::AfterCutover,
+            )
+            .await?;
             self.validation_stage = PostDataValidationStage::Off;
             self.sync_schema(
                 ctx,
@@ -245,13 +269,14 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
     async fn replicate_until_cutover(
         &mut self,
         ctx: &TaskContext<T>,
-        auto_cutover: bool,
+        mode: CutoverMode,
         stage: PostDataValidationStage,
     ) -> Result<(), Error> {
         let wait_for_validation = stage != PostDataValidationStage::AfterCutover;
         let direction = self.state.direction();
         let task_cancel = ctx.cancellation_token();
-        let mut cutover = (!auto_cutover).then(|| CutoverWaiter::register(ctx.root_id()));
+        let mut cutover =
+            (mode == CutoverMode::Manual).then(|| CutoverWaiter::register(ctx.root_id()));
         let mut validation = pin!(self.post_data_validation(ctx, stage).fuse());
 
         loop {
@@ -273,8 +298,10 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
 
             let result = async {
                 let mut cutover_run = pin!(async {
-                    if let Some(cutover) = cutover.as_ref() {
-                        cutover.requested().await;
+                    match (mode, cutover.as_ref()) {
+                        (CutoverMode::Disabled, _) => std::future::pending().await,
+                        (_, Some(cutover)) => cutover.requested().await,
+                        (_, None) => (),
                     }
                     Self::prepare_cutover(ctx, &self.state, &mut self.maintenance, progress.clone())
                         .await
@@ -300,7 +327,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
             .await;
 
             if result.is_err() {
-                self.maintenance.resume_traffic();
+                self.maintenance.resume_traffic().await;
             }
 
             // stop the cluster replication and wait until it gracefully finishes,
@@ -319,7 +346,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
                     "[replication] {direction} cutover aborted: {}, traffic resumed, restarting replication",
                     Error::CatchUpTimeout
                 );
-                self.maintenance.resume_traffic();
+                self.maintenance.resume_traffic().await;
                 // Changes up to the applied LSN are already on the destination.
                 for (shard, tables) in &mut tables {
                     if let Some(applied) = progress.applied_lsn(*shard) {
@@ -397,8 +424,8 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
             .build()
     }
 
-    fn resume_traffic(&mut self) {
-        self.maintenance.resume_traffic();
+    async fn resume_traffic(&mut self) {
+        self.maintenance.resume_traffic().await;
     }
 
     async fn sync_schema(
@@ -424,15 +451,19 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         let cutover_policy = CutoverPolicy::new(config().as_ref().into(), progress);
         cutover_policy.wait_for_stop_threshold().await;
         ctx.set_status(ReplicationStatus::StoppingTraffic.into());
-        maintenance.stop_traffic();
         let result = async {
-            cancel_all(&state.source.identifier().database).await?;
+            maintenance.stop_traffic().await?;
+            let database = &state.source.identifier().database;
+            try_join!(
+                super::ee::cancel_queries(database),
+                cancel_all(database).map_err(Error::from)
+            )?;
             ctx.set_status(ReplicationStatus::WaitingForCatchUp.into());
             cutover_policy.wait_for_catchup().await
         }
         .await;
         if result.is_err() {
-            maintenance.resume_traffic();
+            maintenance.resume_traffic().await;
         }
         result
     }
@@ -440,14 +471,11 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
     /// Execute the cutover: create reverse slots, update the config,
     /// refresh the state and resume traffic.
     async fn cutover(&mut self, ctx: &TaskContext<T>) -> Result<(), Error> {
-        info!("Cutting over");
+        warn!("cutting over");
         ctx.set_status(ReplicationStatus::PreparingReverseReplication.into());
 
-        // remove slots on the current source
-        Box::pin(self.state.drop_slots()).await?;
-        // create replication slots on the destination to allow rollback
         self.state
-            .create_reverse_slots(&ctx.cancellation_token())
+            .prepare_reverse_replication(&ctx.cancellation_token())
             .await?;
         ctx.set_status(
             match self.state.direction() {
@@ -456,13 +484,14 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
             }
             .into(),
         );
-        cutover(
+        let config = cutover(
             &self.state.source.identifier().database,
             &self.state.destination.identifier().database,
         )
         .await?;
+        super::ee::sync_config(&config).await?;
         self.state.reload()?;
-        self.maintenance.resume_traffic();
+        self.maintenance.resume_traffic().await;
         Ok(())
     }
 }
@@ -832,14 +861,28 @@ impl MaintenanceMode {
         }
     }
 
-    fn stop_traffic(&mut self) {
+    /// Pause local traffic, then ask the control plane to pause the other
+    /// instances. A failure means the fleet is not paused; the caller must
+    /// resume traffic.
+    async fn stop_traffic(&mut self) -> Result<(), Error> {
         maintenance_mode::start(None);
         self.stopped_traffic = true;
+        super::ee::stop_traffic(None).await?;
+        Ok(())
     }
 
-    fn resume_traffic(&mut self) {
+    /// Resume local traffic, then ask the control plane to resume the other
+    /// instances. The control plane hook retries until the request succeeds.
+    async fn resume_traffic(&mut self) {
         if self.stopped_traffic {
             maintenance_mode::stop(None);
+            if let Err(err) = super::ee::resume_traffic(None).await {
+                error!(
+                    "[cutover] maintenance mode not disabled across the fleet: {}",
+                    err
+                );
+            }
+
             self.stopped_traffic = false;
         }
     }
@@ -847,7 +890,11 @@ impl MaintenanceMode {
 
 impl Drop for MaintenanceMode {
     fn drop(&mut self) {
-        self.resume_traffic();
+        // Drop cannot await: release the local barrier synchronously so an
+        // aborted task cannot leave traffic stopped.
+        if self.stopped_traffic {
+            maintenance_mode::stop(None);
+        }
     }
 }
 
@@ -1008,13 +1055,16 @@ mod tests {
         let mut maintenance = MaintenanceMode::new();
         assert!(!traffic_stopped());
 
-        maintenance.stop_traffic();
+        maintenance
+            .stop_traffic()
+            .await
+            .expect("no control client in tests");
         assert!(traffic_stopped());
 
-        maintenance.resume_traffic();
+        maintenance.resume_traffic().await;
         assert!(!traffic_stopped());
 
-        maintenance.resume_traffic();
+        maintenance.resume_traffic().await;
         assert!(!traffic_stopped());
     }
 
@@ -1022,7 +1072,10 @@ mod tests {
     async fn dropping_the_maintenance_guard_resumes_traffic() {
         let _guard = MAINTENANCE_TEST_LOCK.lock().await;
         let mut maintenance = MaintenanceMode::new();
-        maintenance.stop_traffic();
+        maintenance
+            .stop_traffic()
+            .await
+            .expect("no control client in tests");
         assert!(traffic_stopped());
 
         drop(maintenance);

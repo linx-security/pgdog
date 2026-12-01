@@ -17,8 +17,6 @@ pub(crate) enum AuthResult {
     NoPassthroughNoUser,
     /// Passthrough auth doesn't allow password changes.
     NoPassthroughPasswordChange,
-    /// Passthrough auth failed database validation.
-    NoPassthroughDatabaseCheck,
     /// No user or database in config.
     NoUserOrDatabase,
     /// Client didn't provide password message.
@@ -51,7 +49,6 @@ impl AuthResult {
             Self::NoClientCertificate => "no_client_certificate",
             Self::NoPassthroughNoUser => "passthrough_no_user",
             Self::NoPassthroughPasswordChange => "passthrough_password_change",
-            Self::NoPassthroughDatabaseCheck => "passthrough_database_check",
             Self::NoUserOrDatabase => "no_user_or_database",
             Self::NoPasswordMessage => "no_password_message",
             Self::NoStsToken => "sts_token_rejected",
@@ -83,9 +80,6 @@ impl Display for AuthResult {
             Self::NoPassthroughNoUser => write!(f, "no user in config (passthrough auth)"),
             Self::NoPassthroughPasswordChange => {
                 write!(f, "passthrough auth does not allow password change")
-            }
-            Self::NoPassthroughDatabaseCheck => {
-                write!(f, "passthrough auth failed database validation")
             }
             Self::NoUserOrDatabase => write!(f, "no user or database in config"),
             Self::NoPasswordMessage => write!(f, "client did not send password message"),

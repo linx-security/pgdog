@@ -8,14 +8,15 @@ pub(crate) mod sync;
 pub(crate) mod system;
 pub(crate) mod time;
 
+pub(crate) use pgdog_util::format_bytes;
 pub(crate) use time::{
     format_time, human_duration, human_duration_display, millis, postgres_now, safe_interval,
-    safe_sleep, safe_timeout,
+    safe_sleep, safe_timeout, safe_timeout_from,
 };
 
 use futures::future::Either;
 use once_cell::sync::Lazy;
-use rand::{Rng, distr::Alphanumeric};
+use rand::{RngExt, distr::Alphanumeric};
 use std::ops::ControlFlow;
 use std::{env, future::Future, future::ready};
 use tokio::task::{JoinError, spawn_blocking};
@@ -134,26 +135,6 @@ pub(crate) fn number_human(n: u64) -> String {
     result.chars().rev().collect()
 }
 
-/// Format a byte count into a human-readable string.
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-    const TB: u64 = GB * 1024;
-
-    if bytes < KB {
-        format!("{} B", bytes)
-    } else if bytes < MB {
-        format!("{:.2} KB", bytes as f64 / KB as f64)
-    } else if bytes < GB {
-        format!("{:.2} MB", bytes as f64 / MB as f64)
-    } else if bytes < TB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
-    } else {
-        format!("{:.2} TB", bytes as f64 / TB as f64)
-    }
-}
-
 /// Get user and database parameters.
 ///
 /// These parameters are standard and defined by the Postgres protocol.
@@ -217,6 +198,11 @@ impl<T, E> ResultControlFlowExt<T, E> for Result<T, E> {
         }
     }
 }
+
+#[cfg(not(feature = "bench"))]
+pub(crate) type LruHasher = lru::DefaultHasher;
+#[cfg(feature = "bench")]
+pub(crate) type LruHasher = foldhash::fast::FixedState;
 
 #[cfg(test)]
 mod test {

@@ -8,8 +8,8 @@ use std::{
 
 use crate::{
     frontend::router::parser::{
-        Aggregate, DistinctBy, DistinctColumn, Limit, OrderBy,
-        rewrite::statement::projection::ProjectionRewritePlan,
+        Aggregate, Limit, OrderBy,
+        rewrite::statement::{distinct_on::DistinctColumn, projection::ProjectionRewritePlan},
     },
     net::{
         Decoder,
@@ -21,7 +21,9 @@ use pgdog_postgres_types::Datum;
 
 use super::Aggregates;
 
-mod having;
+pub(crate) mod having;
+
+use having::HavingInputs;
 
 /// Sort and aggregate rows received from multiple shards.
 #[derive(Default, Debug, Clone)]
@@ -55,17 +57,17 @@ impl Buffer {
         let mut cols = vec![];
         for column in columns {
             match column {
-                OrderBy::Asc(_) => cols.push(column.clone()),
-                OrderBy::AscColumn(name) => {
+                OrderBy::Asc(..) => cols.push(column.clone()),
+                OrderBy::AscColumn(name, nulls) => {
                     if let Some(index) = decoder.row_description().field_index(name) {
-                        cols.push(OrderBy::Asc(index + 1));
+                        cols.push(OrderBy::Asc(index + 1, *nulls));
                     }
                     // TODO: Error out instead of silently not sorting.
                 }
-                OrderBy::Desc(_) => cols.push(column.clone()),
-                OrderBy::DescColumn(name) => {
+                OrderBy::Desc(..) => cols.push(column.clone()),
+                OrderBy::DescColumn(name, nulls) => {
                     if let Some(index) = decoder.row_description().field_index(name) {
-                        cols.push(OrderBy::Desc(index + 1));
+                        cols.push(OrderBy::Desc(index + 1, *nulls));
                     }
                     // TODO: Error out instead of silently not sorting.
                 }
@@ -85,6 +87,7 @@ impl Buffer {
                 .filter_map(|col| {
                     let index = col.index();
                     let asc = col.asc();
+                    let nulls_first = col.nulls_first();
                     let index = index?;
                     let left = a.get_column(index, decoder);
                     let right = b.get_column(index, decoder);
@@ -105,17 +108,17 @@ impl Buffer {
                                     Some(Ordering::Equal)
                                 }
                             } else {
-                                // FIXME(sage): We don't handle ASC NULLS FIRST or
-                                // DESC NULLS LAST we should either error or add
-                                // support rather than silently do the wrong sorting
-                                match (&left.value, &right.value, asc) {
-                                    (Datum::Null, Datum::Null, _) => Some(Ordering::Equal),
-                                    (Datum::Null, _, true) => Some(Ordering::Greater),
-                                    (_, Datum::Null, true) => Some(Ordering::Less),
-                                    (Datum::Null, _, false) => Some(Ordering::Less),
-                                    (_, Datum::Null, false) => Some(Ordering::Greater),
-                                    (a, b, true) => a.partial_cmp(b),
-                                    (a, b, false) => b.partial_cmp(a),
+                                let null = if nulls_first {
+                                    Ordering::Less
+                                } else {
+                                    Ordering::Greater
+                                };
+                                match (&left.value, &right.value) {
+                                    (Datum::Null, Datum::Null) => Some(Ordering::Equal),
+                                    (Datum::Null, _) => Some(null),
+                                    (_, Datum::Null) => Some(null.reverse()),
+                                    (a, b) if asc => a.partial_cmp(b),
+                                    (a, b) => b.partial_cmp(a),
                                 }
                             }
                         }
@@ -158,28 +161,20 @@ impl Buffer {
         Ok(())
     }
 
-    /// Apply `HAVING` after all partial aggregate rows have been merged.
-    pub(super) fn having(
-        &mut self,
+    /// Collect the merged `HAVING` operands, before hidden columns are dropped.
+    pub(super) fn having_inputs(
+        &self,
         plan: Option<&ProjectionRewritePlan>,
         decoder: &Decoder,
-    ) -> Result<(), super::Error> {
-        let Some(plan) = plan else {
-            return Ok(());
+    ) -> Result<Option<HavingInputs>, super::Error> {
+        let Some(having) = plan.and_then(|plan| plan.having.as_deref()) else {
+            return Ok(None);
         };
-        let Some(having) = plan.having.as_ref() else {
-            return Ok(());
-        };
-        let evaluator = having::Evaluator::new(having.expression(), decoder);
-
-        let mut filtered = VecDeque::with_capacity(self.buffer.len());
-        for row in self.buffer.drain(..) {
-            if evaluator.evaluate(&row, decoder)? {
-                filtered.push_back(row);
-            }
-        }
-        self.buffer = filtered;
-        Ok(())
+        Ok(Some(HavingInputs::new(
+            &self.buffer,
+            having.rewrite().operand_aliases(),
+            decoder,
+        )?))
     }
 
     pub(super) fn drop_helper_columns(
@@ -198,39 +193,40 @@ impl Buffer {
         }
     }
 
-    pub(super) fn distinct(&mut self, distinct: &Option<DistinctBy>, decoder: &Decoder) {
-        if let Some(distinct) = distinct {
-            match distinct {
-                DistinctBy::Row => {
-                    self.buffer.retain(|row| self.distinct.insert(row.clone()));
+    /// Remove duplicate rows of a plain `DISTINCT`. Runs on the rows the
+    /// client gets, after the helper columns are dropped.
+    pub(super) fn distinct(&mut self) {
+        self.buffer.retain(|row| self.distinct.insert(row.clone()));
+    }
+
+    /// Keep the first row of every `DISTINCT ON` key. Runs on sorted rows
+    /// that still have their helper columns, which can hold the key.
+    pub(super) fn distinct_on(&mut self, columns: &[DistinctColumn], decoder: &Decoder) {
+        // Resolved once: looking a name up is O(number of columns).
+        let Some(indices) = columns
+            .iter()
+            .map(|column| match column {
+                DistinctColumn::Index(index) => Some(*index),
+                DistinctColumn::Name(name) | DistinctColumn::Hidden(name) => {
+                    decoder.row_description().field_index(name)
                 }
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            // Without the whole key every row would look like a duplicate.
+            return;
+        };
 
-                DistinctBy::Columns(columns) => {
-                    self.buffer.retain(|row| {
-                        let mut dr = DataRow::new();
-                        for col in columns {
-                            match col {
-                                DistinctColumn::Index(index) => {
-                                    if let Some(data) = row.column(*index) {
-                                        dr.add(data);
-                                    }
-                                }
-
-                                DistinctColumn::Name(name) => {
-                                    if let Some(index) = decoder.row_description().field_index(name)
-                                        && let Some(data) = row.column(index)
-                                    {
-                                        dr.add(data);
-                                    }
-                                }
-                            }
-                        }
-
-                        self.distinct.insert(dr)
-                    });
+        self.buffer.retain(|row| {
+            let mut key = DataRow::new();
+            for index in &indices {
+                if let Some(data) = row.column(*index) {
+                    key.add(data);
                 }
             }
-        }
+
+            self.distinct.insert(key)
+        });
     }
 
     /// Take messages from buffer.
@@ -277,17 +273,18 @@ impl Buffer {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::frontend::router::parser::rewrite::statement::projection::HavingRewriteResult;
-    use crate::frontend::router::parser::{CompareOperator, HavingExpr, HavingValue};
+    use crate::frontend::router::parser::Nulls;
     use crate::net::{Datum, Field, Format, RowDescription};
     use bytes::Bytes;
-    use pg_raw_parse::Node;
 
     #[test]
     fn test_sort_buffer() {
         let mut buf = Buffer::default();
         let rd = RowDescription::new(&[Field::bigint("one"), Field::text("two")]);
-        let columns = [OrderBy::Asc(1), OrderBy::Desc(2)];
+        let columns = [
+            OrderBy::Asc(1, Nulls::Default),
+            OrderBy::Desc(2, Nulls::Default),
+        ];
 
         for i in 0..25_i64 {
             let mut dr = DataRow::new();
@@ -311,6 +308,71 @@ mod test {
         }
 
         assert_eq!(i, 26);
+    }
+
+    fn sorted_with_nulls(order_by: OrderBy) -> Vec<Option<i64>> {
+        let mut buf = Buffer::default();
+        let decoder = Decoder::from(RowDescription::new(&[Field::bigint("value")]));
+
+        for value in [Some(2_i64), None, Some(1), None, Some(3)] {
+            let mut dr = DataRow::new();
+            dr.add(value);
+            buf.add(dr.message()).unwrap();
+        }
+
+        buf.sort(&[order_by], &decoder);
+        buf.mark_full();
+
+        let mut sorted = vec![];
+        while let Some(message) = buf.take() {
+            let dr = DataRow::from_bytes(message.to_bytes()).unwrap();
+            sorted.push(dr.get::<i64>(0, Format::Text));
+        }
+        sorted
+    }
+
+    #[test]
+    fn test_sort_buffer_nulls_default() {
+        assert_eq!(
+            sorted_with_nulls(OrderBy::Asc(1, Nulls::Default)),
+            [Some(1), Some(2), Some(3), None, None]
+        );
+        assert_eq!(
+            sorted_with_nulls(OrderBy::Desc(1, Nulls::Default)),
+            [None, None, Some(3), Some(2), Some(1)]
+        );
+    }
+
+    #[test]
+    fn test_sort_buffer_nulls_first_last() {
+        assert_eq!(
+            sorted_with_nulls(OrderBy::Asc(1, Nulls::First)),
+            [None, None, Some(1), Some(2), Some(3)]
+        );
+        assert_eq!(
+            sorted_with_nulls(OrderBy::Asc(1, Nulls::Last)),
+            [Some(1), Some(2), Some(3), None, None]
+        );
+        assert_eq!(
+            sorted_with_nulls(OrderBy::Desc(1, Nulls::First)),
+            [None, None, Some(3), Some(2), Some(1)]
+        );
+        assert_eq!(
+            sorted_with_nulls(OrderBy::Desc(1, Nulls::Last)),
+            [Some(3), Some(2), Some(1), None, None]
+        );
+    }
+
+    #[test]
+    fn test_sort_buffer_nulls_by_column_name() {
+        assert_eq!(
+            sorted_with_nulls(OrderBy::AscColumn("value".into(), Nulls::First)),
+            [None, None, Some(1), Some(2), Some(3)]
+        );
+        assert_eq!(
+            sorted_with_nulls(OrderBy::DescColumn("value".into(), Nulls::Last)),
+            [Some(3), Some(2), Some(1), None, None]
+        );
     }
 
     #[test]
@@ -364,62 +426,10 @@ mod test {
     }
 
     #[test]
-    fn having_filters_after_grouped_aggregate_merge() {
-        let ast = pg_raw_parse::parse(
-            "SELECT customer_id, COUNT(*), \
-             COUNT(*) AS __pgdog_having_0, 3::bigint AS __pgdog_having_1 \
-             FROM purchases GROUP BY customer_id",
-        )
-        .unwrap();
-        let Node::SelectStmt(select) = ast.stmts().next().unwrap() else {
-            panic!("not a select")
-        };
-        let aggregate = Aggregate::parse(select, &Default::default());
-        let decoder = Decoder::from(RowDescription::new(&[
-            Field::bigint("customer_id"),
-            Field::bigint("count"),
-            Field::bigint("__pgdog_having_0"),
-            Field::bigint("__pgdog_having_1"),
-        ]));
-
-        let plan = ProjectionRewritePlan {
-            having: Some(Box::new(HavingRewriteResult::new(
-                crate::frontend::router::parser::HavingRewritePlan::new(
-                    HavingExpr::Compare {
-                        left: HavingValue::new("__pgdog_having_0".into()),
-                        operator: CompareOperator::Greater,
-                        right: HavingValue::new("__pgdog_having_1".into()),
-                    },
-                    vec!["__pgdog_having_0".into(), "__pgdog_having_1".into()],
-                ),
-                aggregate.clone(),
-            ))),
-            ..Default::default()
-        };
-
-        let mut buffer = Buffer::default();
-        for (customer, partial_count) in [(1_i64, 2_i64), (1, 2), (2, 1), (2, 1)] {
-            let mut row = DataRow::new();
-            row.add(customer)
-                .add(partial_count)
-                .add(partial_count)
-                .add(3_i64);
-            buffer.add(row.message()).unwrap();
-        }
-
-        buffer.aggregate(&aggregate, &decoder, Some(&plan)).unwrap();
-        buffer.having(Some(&plan), &decoder).unwrap();
-
-        assert_eq!(buffer.len(), 1);
-        assert_eq!(buffer.buffer[0].get::<i64>(0, Format::Text).unwrap(), 1);
-        assert_eq!(buffer.buffer[0].get::<i64>(1, Format::Text).unwrap(), 4);
-    }
-
-    #[test]
     fn test_sort_buffer_with_timestamps() {
         let mut buf = Buffer::default();
         let rd = RowDescription::new(&[Field::timestamp("created_at"), Field::text("name")]);
-        let columns = [OrderBy::Asc(1)]; // Sort by timestamp column
+        let columns = [OrderBy::Asc(1, Nulls::Default)]; // Sort by timestamp column
 
         // Add timestamps in random order
         let timestamps = [
@@ -462,7 +472,7 @@ mod test {
     fn test_sort_buffer_with_numeric() {
         let mut buf = Buffer::default();
         let rd = RowDescription::new(&[Field::numeric("price"), Field::text("product")]);
-        let columns = [OrderBy::Desc(1)]; // Sort by numeric column descending
+        let columns = [OrderBy::Desc(1, Nulls::Default)]; // Sort by numeric column descending
 
         // Add numeric values in random order
         let prices = [
@@ -512,7 +522,7 @@ mod test {
     fn test_sort_buffer_with_numeric_binary() {
         let mut buf = Buffer::default();
         let rd = RowDescription::new(&[Field::numeric_binary("price"), Field::text("product")]);
-        let columns = [OrderBy::Desc(1)]; // Sort by numeric column descending
+        let columns = [OrderBy::Desc(1, Nulls::Default)]; // Sort by numeric column descending
 
         // Test values with their expected binary representations
         let test_cases = [
@@ -558,7 +568,7 @@ mod test {
     fn test_sort_buffer_with_numeric_edge_cases() {
         let mut buf = Buffer::default();
         let rd = RowDescription::new(&[Field::numeric("value"), Field::text("description")]);
-        let columns = [OrderBy::Asc(1)]; // Sort by numeric column ascending
+        let columns = [OrderBy::Asc(1, Nulls::Default)]; // Sort by numeric column ascending
 
         // Test edge cases: negative numbers, very large numbers, very small decimals, zero
         let values = [
@@ -681,7 +691,7 @@ mod test {
         }
 
         let mut distinct_row = buf.clone();
-        distinct_row.distinct(&Some(DistinctBy::Row), &decoder);
+        distinct_row.distinct();
 
         assert_eq!(distinct_row.buffer.len(), 15);
 
@@ -690,7 +700,7 @@ mod test {
             DistinctColumn::Name("id".to_string()),
         ] {
             let mut distinct_id = buf.clone();
-            distinct_id.distinct(&Some(DistinctBy::Columns(vec![distinct])), &decoder);
+            distinct_id.distinct_on(&[distinct], &decoder);
             assert_eq!(distinct_id.buffer.len(), 5);
         }
 
@@ -699,9 +709,14 @@ mod test {
             DistinctColumn::Name("email".to_string()),
         ] {
             let mut distinct_id = buf.clone();
-            distinct_id.distinct(&Some(DistinctBy::Columns(vec![distinct])), &decoder);
+            distinct_id.distinct_on(&[distinct], &decoder);
             assert_eq!(distinct_id.buffer.len(), 3);
         }
+
+        // A key that isn't in the rows can't tell them apart: all are kept.
+        let mut missing = buf.clone();
+        missing.distinct_on(&[DistinctColumn::Name("missing".into())], &decoder);
+        assert_eq!(missing.buffer.len(), 15);
 
         let mut buf = Buffer::default();
 
@@ -715,7 +730,7 @@ mod test {
         }
 
         assert_eq!(buf.buffer.len(), 15);
-        buf.distinct(&Some(DistinctBy::Row), &decoder);
+        buf.distinct();
 
         assert_eq!(buf.buffer.len(), 3);
     }

@@ -1,9 +1,9 @@
 use crate::{
-    backend::pool::{Connection, Request},
+    backend::pool::{Connection, LbRequest},
     config::config,
     frontend::{
         BufferedQuery, Client, ClientComms, ClientRequest, Command, DiscardTarget, Error, Router,
-        RouterContext, Stats,
+        RouterContext, Stats, UnlistenTarget,
         client::query_engine::{hooks::QueryEngineHooks, route_query::ClusterCheck},
         prepared_statements::Error as PreparedStatementError,
         router::{Route, parser::Shard},
@@ -21,6 +21,7 @@ pub(crate) mod deallocate;
 pub(crate) mod discard;
 pub(crate) mod end_transaction;
 pub(crate) mod fake;
+pub(crate) mod healthcheck;
 pub(crate) mod hooks;
 pub(crate) mod incomplete_requests;
 pub(crate) mod internal_values;
@@ -66,6 +67,7 @@ pub(crate) struct QueryEngine {
     stats: Stats,
     backend: Connection,
     streaming: bool,
+    defer_flush: bool,
     two_pc: TwoPc,
     notify_buffer: NotifyBuffer,
     pending_explain: Option<ExplainResponseState>,
@@ -98,6 +100,7 @@ impl QueryEngine {
             hooks: QueryEngineHooks::new(),
             stats: Stats::default(),
             streaming: bool::default(),
+            defer_flush: false,
             two_pc: TwoPc::default(),
             notify_buffer: NotifyBuffer::default(),
             pending_explain: None,
@@ -116,6 +119,10 @@ impl QueryEngine {
     /// Token cancelled when an admin terminates this client's cluster (FORCE_RELOAD).
     pub(crate) fn cancellation_token(&self) -> CancellationToken {
         self.backend.cancellation_token()
+    }
+
+    pub(crate) fn cluster_reloads(&self) -> usize {
+        self.backend.cluster_reloads()
     }
 
     /// Wait for an async message from the backend.
@@ -143,7 +150,8 @@ impl QueryEngine {
             return Ok(result);
         }
 
-        self.stats.received(client_request.total_message_len());
+        self.stats
+            .received(client_request.total_message_len(), context.query_start);
         self.set_state(State::Active); // Client is active.
 
         if self.discard_until_sync(client_request) {
@@ -232,8 +240,13 @@ impl QueryEngine {
                 transaction_type,
                 ..
             } => {
-                self.start_transaction(context, client_request, query.clone(), *transaction_type)
-                    .await?
+                self.start_transaction(
+                    context,
+                    client_request,
+                    query.as_ref().clone(),
+                    *transaction_type,
+                )
+                .await?
             }
             Command::CommitTransaction { .. } => {
                 if self.backend.connected() {
@@ -266,6 +279,9 @@ impl QueryEngine {
                     self.router.unpin();
                     context.params.rollback();
                 }
+            }
+            Command::Query(_) if client_request.is_healthcheck() => {
+                self.healthcheck(context, client_request).await?
             }
             Command::Query(_) => {
                 self.execute(context, client_request, rewrite_result)
@@ -300,8 +316,8 @@ impl QueryEngine {
                 )
                 .await?
             }
-            Command::Unlisten(channel) => {
-                self.unlisten(context, &client_request.messages, &channel.clone())
+            Command::Unlisten(target) => {
+                self.unlisten(context, &client_request.messages, &target.clone())
                     .await?
             }
             Command::Set {

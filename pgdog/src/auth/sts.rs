@@ -238,6 +238,7 @@ pub(crate) fn precheck(password: &str, server_id: &str) -> Result<PrecheckedToke
     precheck_at(password, server_id, SystemTime::now())
 }
 
+#[allow(clippy::unnecessary_lazy_evaluations)] // `ok_or` is banned (clippy.toml)
 fn precheck_at(
     password: &str,
     server_id: &str,
@@ -295,7 +296,7 @@ fn precheck_at(
     let expires: u64 = expires
         .as_deref()
         .and_then(|e| e.parse().ok())
-        .ok_or(StsAuthError::InvalidExpires)?;
+        .ok_or_else(|| StsAuthError::InvalidExpires)?;
     if expires > MAX_EXPIRES {
         return Err(StsAuthError::ExpiresTooLong);
     }
@@ -303,14 +304,14 @@ fn precheck_at(
     let date = date
         .as_deref()
         .and_then(parse_amz_date)
-        .ok_or(StsAuthError::InvalidDate)?;
+        .ok_or_else(|| StsAuthError::InvalidDate)?;
 
     let expires_at = date + Duration::from_secs(expires);
     if expires_at <= now {
         return Err(StsAuthError::Expired);
     }
 
-    let signed_headers = signed_headers.ok_or(StsAuthError::MissingSignedHeaders)?;
+    let signed_headers = signed_headers.ok_or_else(|| StsAuthError::MissingSignedHeaders)?;
     let mut host_signed = false;
     let mut server_id_signed = false;
     for header in signed_headers.split(';') {
