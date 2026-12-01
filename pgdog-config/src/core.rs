@@ -1,5 +1,7 @@
 use indexmap::IndexMap;
+use pgdog_util::deserialize::{Deserialized, WithUnknownFields, deserialize_with_unknown_fields};
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::read_to_string;
@@ -50,7 +52,7 @@ impl ConfigAndUsers {
     pub fn load(config_path: &Path, users_path: &Path) -> Result<Self, Error> {
         let config_text = read_to_string(config_path).ok();
         let mut config: Config = if let Some(text) = &config_text {
-            let config = match toml::from_str(text) {
+            let config = match parse_toml_strict::<Config>(config_path, text) {
                 Ok(config) => config,
                 Err(err) => {
                     let error = Error::config(text, err);
@@ -74,8 +76,8 @@ impl ConfigAndUsers {
 
         let users_text = read_to_string(users_path).ok();
         let mut users: Users = if let Some(text) = &users_text {
-            let users: Users = match toml::from_str(text) {
-                Ok(config) => config,
+            let users: Users = match parse_toml_strict::<Users>(users_path, text) {
+                Ok(users) => users,
                 Err(err) => {
                     let error = Error::config(text, err);
                     error!("failed to load {}: {}", users_path.display(), error);
@@ -122,6 +124,7 @@ impl ConfigAndUsers {
         self.users.check(&self.config);
         self.validate_server_auth()?;
         self.validate_database_tls()?;
+        self.validate_sts_client_auth()?;
         Ok(())
     }
 
@@ -168,6 +171,52 @@ impl ConfigAndUsers {
         Ok(())
     }
 
+    fn validate_sts_client_auth(&self) -> Result<(), Error> {
+        for user in &self.users.users {
+            if user.allowed_iam_arns.is_empty() {
+                continue;
+            }
+
+            // Trim: a whitespace-only value would end up in the signed
+            // `x-pgdog-server-id` header where it can never match a real
+            // audience, so it's as good as unset.
+            let sts_server_id = self
+                .config
+                .general
+                .sts_server_id
+                .as_deref()
+                .unwrap_or("")
+                .trim();
+            if sts_server_id.is_empty() {
+                return Err(Error::ParseError(format!(
+                    r#"user "{}" (database "{}") has "allowed_iam_arns" but "sts_server_id" is not set in the [general] section"#,
+                    user.name, user.database
+                )));
+            }
+
+            if self.config.general.passthrough_auth != PassthroughAuth::Disabled {
+                return Err(Error::ParseError(
+                    "\"passthrough_auth\" must be \"disabled\" when any user has \"allowed_iam_arns\"".into(),
+                ));
+            }
+
+            for arn in &user.allowed_iam_arns {
+                let iam_role = arn.starts_with("arn:aws:iam::") && arn.contains(":role/");
+                let assumed_role =
+                    arn.starts_with("arn:aws:sts::") && arn.contains(":assumed-role/");
+
+                if !iam_role && !assumed_role {
+                    return Err(Error::ParseError(format!(
+                        r#"user "{}" (database "{}") has an invalid "allowed_iam_arns" entry "{}": expected "arn:aws:iam::<account>:role/<name>" or "arn:aws:sts::<account>:assumed-role/<name>/<session>""#,
+                        user.name, user.database, arn
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Prepared statements are enabled.
     pub fn prepared_statements(&self) -> PreparedStatementsLevel {
         // Disable prepared statements automatically in session mode
@@ -205,9 +254,44 @@ impl Default for ConfigAndUsers {
     }
 }
 
+pub fn parse_toml<T>(text: &str) -> Result<Deserialized<T>, toml::de::Error>
+where
+    T: DeserializeOwned + WithUnknownFields,
+{
+    deserialize_with_unknown_fields(toml::Deserializer::new(text))
+}
+
+pub fn parse_toml_strict<T>(path: &Path, text: &str) -> Result<T, toml::de::Error>
+where
+    T: DeserializeOwned + WithUnknownFields,
+{
+    let deserialized = parse_toml::<T>(text)?;
+    if !deserialized.unknown_fields.is_empty() {
+        warn!(
+            file = %path.display(),
+            fields = ?deserialized.unknown_fields,
+            "unknown fields in config, ignoring"
+        );
+    }
+    Ok(deserialized.value)
+}
+
+impl WithUnknownFields for Config {
+    fn unknown_fields(&self) -> impl Iterator<Item = String> + '_ {
+        self.databases
+            .iter()
+            .enumerate()
+            .flat_map(|(index, database)| {
+                database
+                    .unknown_fields()
+                    .map(move |field| format!("databases.{index}.{field}"))
+            })
+    }
+}
+
 /// Configuration.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct Config {
     /// General settings are relevant to the operations of the pooler itself, or apply to all database pools.
     ///
@@ -1704,6 +1788,132 @@ shard = 0
     }
 
     #[test]
+    fn test_allowed_iam_arns_requires_sts_server_id() {
+        // Unset, empty, and whitespace-only `sts_server_id` are all
+        // rejected: a whitespace-only value would go into the signed
+        // audience header where it can never match.
+        for sts_server_id in [
+            None,
+            Some(String::new()),
+            Some("   ".into()),
+            Some(" \t\n ".into()),
+        ] {
+            let mut config = ConfigAndUsers::default();
+            config.config.general.sts_server_id = sts_server_id;
+            config.users.users.push(crate::User {
+                name: "alice".into(),
+                database: "db".into(),
+                allowed_iam_arns: vec!["arn:aws:iam::123456789012:role/some-role".into()],
+                ..Default::default()
+            });
+
+            let err = config.check().unwrap_err().to_string();
+            assert!(err.contains("allowed_iam_arns"));
+            assert!(err.contains("sts_server_id"));
+        }
+    }
+
+    #[test]
+    fn test_allowed_iam_arns_rejects_passthrough_auth() {
+        let mut config = ConfigAndUsers::default();
+        config.config.general.sts_server_id = Some("pgdog-example".into());
+        config.config.general.passthrough_auth = PassthroughAuth::Enabled;
+        config.users.users.push(crate::User {
+            name: "alice".into(),
+            database: "db".into(),
+            allowed_iam_arns: vec!["arn:aws:iam::123456789012:role/some-role".into()],
+            ..Default::default()
+        });
+
+        let err = config.check().unwrap_err().to_string();
+        assert!(err.contains("passthrough_auth"));
+        assert!(err.contains("allowed_iam_arns"));
+    }
+
+    #[test]
+    fn test_allowed_iam_arns_rejects_malformed_arns() {
+        for bad in [
+            "not-an-arn",
+            "arn:aws:iam::123456789012:user/bob",
+            "arn:aws:sts::123456789012:role/some-role",
+            "arn:aws:iam::123456789012:assumed-role/some-role/session",
+            "arn:aws:s3:::bucket",
+            "",
+        ] {
+            let mut config = ConfigAndUsers::default();
+            config.config.general.sts_server_id = Some("pgdog-example".into());
+            config.users.users.push(crate::User {
+                name: "alice".into(),
+                database: "db".into(),
+                allowed_iam_arns: vec![bad.into()],
+                ..Default::default()
+            });
+
+            let err = config.check().unwrap_err().to_string();
+            assert!(
+                err.contains("allowed_iam_arns"),
+                "expected error for {bad:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_allowed_iam_arns_accepts_valid_config() {
+        let mut config = ConfigAndUsers::default();
+        config.config.general.sts_server_id = Some("pgdog-example".into());
+        config.users.users.push(crate::User {
+            name: "alice".into(),
+            database: "db".into(),
+            allowed_iam_arns: vec![
+                "arn:aws:iam::123456789012:role/app-service-role".into(),
+                "arn:aws:sts::123456789012:assumed-role/some-role/session".into(),
+            ],
+            ..Default::default()
+        });
+
+        config.check().unwrap();
+    }
+
+    #[test]
+    fn test_sts_server_id_parses_from_toml() {
+        let source = r#"
+[general]
+sts_server_id = "pgdog-example"
+"#;
+        let config: Config = toml::from_str(source).unwrap();
+        assert_eq!(
+            config.general.sts_server_id.as_deref(),
+            Some("pgdog-example")
+        );
+
+        let config: Config = toml::from_str("[general]").unwrap();
+        assert_eq!(config.general.sts_server_id, None);
+    }
+
+    #[test]
+    fn test_allowed_iam_arns_parses_from_toml_and_defaults_empty() {
+        let source = r#"
+[[users]]
+name = "app_rw"
+database = "pool"
+allowed_iam_arns = ["arn:aws:iam::123456789012:role/app-service-role"]
+"#;
+        let users: crate::Users = toml::from_str(source).unwrap();
+        assert_eq!(
+            users.users[0].allowed_iam_arns,
+            vec!["arn:aws:iam::123456789012:role/app-service-role".to_string()]
+        );
+
+        let source = r#"
+[[users]]
+name = "alice"
+database = "db"
+"#;
+        let users: crate::Users = toml::from_str(source).unwrap();
+        assert!(users.users[0].allowed_iam_arns.is_empty());
+    }
+
+    #[test]
     fn test_sharded_table_inline_mapping() {
         let source = r#"
 [[sharded_tables]]
@@ -1863,6 +2073,102 @@ column = "legacy_id"
         );
 
         assert_eq!(config.sharded_tables[4].mapping, None);
+    }
+
+    #[test]
+    fn config_toml_ignores_unknown_fields() {
+        let source = r#"
+unknown_top_level = 1
+
+[general]
+port = 6433
+unknown_general = true
+
+[unknown_section]
+key = 1
+
+[[databases]]
+name = "prod"
+host = "127.0.0.1"
+tls_verify = "disabled"
+pool_size_primary = 5
+unknown_database = "x"
+"#;
+        let config: Config = toml::from_str(source).unwrap();
+        assert_eq!(config.general.port, 6433);
+        assert_eq!(config.databases[0].name, "prod");
+        assert_eq!(
+            config.databases[0].tls.tls_verify,
+            Some(TlsVerifyMode::Disabled)
+        );
+        assert_eq!(config.databases[0].role_config.pool_size_primary, Some(5));
+
+        let strict = parse_toml::<Config>(source).unwrap();
+        assert_eq!(strict.value, config);
+        let mut unknown_fields = strict.unknown_fields;
+        unknown_fields.sort();
+        assert_eq!(
+            unknown_fields,
+            [
+                "databases.0.unknown_database",
+                "general.unknown_general",
+                "unknown_section",
+                "unknown_top_level",
+            ]
+        );
+
+        let source = r#"
+[[users]]
+name = "alice"
+database = "prod"
+pool_size_primary = 5
+unknown_user = 1
+"#;
+        let users: Users = toml::from_str(source).unwrap();
+        assert_eq!(users.users[0].name, "alice");
+        assert_eq!(users.users[0].role_config.pool_size_primary, Some(5));
+
+        let strict = parse_toml::<Users>(source).unwrap();
+        assert_eq!(strict.value, users);
+        assert_eq!(strict.unknown_fields, ["users.0.unknown_user"]);
+    }
+
+    #[test]
+    fn config_and_users_json_ignores_unknown_fields() {
+        let source = r#"{
+            "unknown_top_level": 1,
+            "config_path": "pgdog.toml",
+            "users_path": "users.toml",
+            "config": {
+                "unknown_config": 1,
+                "unknown_section": { "key": 1 },
+                "general": { "port": 6433, "unknown_general": true },
+                "databases": [{
+                    "name": "prod",
+                    "host": "127.0.0.1",
+                    "tls_verify": "disabled",
+                    "unknown_database": "x"
+                }]
+            },
+            "users": {
+                "unknown_users": 1,
+                "users": [{
+                    "name": "alice",
+                    "database": "prod",
+                    "pool_size_primary": 5,
+                    "unknown_user": 1
+                }]
+            }
+        }"#;
+        let config: ConfigAndUsers = serde_json::from_str(source).unwrap();
+        assert_eq!(config.config.general.port, 6433);
+        assert_eq!(config.config.databases[0].name, "prod");
+        assert_eq!(
+            config.config.databases[0].tls.tls_verify,
+            Some(TlsVerifyMode::Disabled)
+        );
+        assert_eq!(config.users.users[0].name, "alice");
+        assert_eq!(config.users.users[0].role_config.pool_size_primary, Some(5));
     }
 }
 

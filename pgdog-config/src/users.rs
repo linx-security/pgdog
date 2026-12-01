@@ -1,14 +1,15 @@
+use pgdog_util::deserialize::{UnknownFields, WithUnknownFields};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::LazyLock;
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::core::Config;
 use super::pooling::PoolerMode;
-use crate::RoleConfig;
 use crate::util::random_string;
+use crate::{AuthType, ReadWriteSplit, RoleConfig};
 use schemars::JsonSchema;
 
 /// Plugins are dynamically loaded at PgDog startup. These settings control which plugins are loaded.
@@ -17,7 +18,7 @@ use schemars::JsonSchema;
 ///
 /// <https://docs.pgdog.dev/configuration/pgdog.toml/plugins/>
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct Plugin {
     /// Name of the plugin to load. This is used by PgDog to look up the shared library object in `LD_LIBRARY_PATH`. For example, if your plugin name is `router`, PgDog will look for `librouter.so` on Linux, `librouter.dll` on Windows, and `librouter.dylib` on Mac OS.
     ///
@@ -35,7 +36,7 @@ pub struct Plugin {
 ///
 /// <https://docs.pgdog.dev/configuration/users.toml/users/>
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct Users {
     /// Admin database configuration.
     pub admin: Option<Admin>,
@@ -46,14 +47,32 @@ pub struct Users {
     pub users: Vec<User>,
 }
 
+impl WithUnknownFields for Users {
+    fn unknown_fields(&self) -> impl Iterator<Item = String> + '_ {
+        self.users.iter().enumerate().flat_map(|(index, user)| {
+            user.unknown_fields()
+                .map(move |field| format!("users.{index}.{field}"))
+        })
+    }
+}
+
 impl Users {
     /// Run configuration checks.
     pub fn check(&mut self, config: &Config) {
         for user in &mut self.users {
+            if !user.allowed_iam_arns.is_empty() {
+                info!(
+                    r#"user "{}" (database "{}") uses STS client auth ({} allowed IAM ARNs)"#,
+                    user.name,
+                    user.database,
+                    user.allowed_iam_arns.len(),
+                );
+            }
+
             if user.passwords().is_empty() {
-                if !config.general.passthrough_auth() && user.identity.is_none() {
+                if user.requires_password(config) {
                     warn!(
-                        r#"user "{}" (database "{}") doesn't have a password, passthrough auth and mTLS are disabled"#,
+                        r#"user "{}" (database "{}") doesn't have a password, while passthrough auth, external token, and mTLS auth are disabled"#,
                         user.name, user.database,
                     );
                 }
@@ -69,6 +88,7 @@ impl Users {
                         if min_pool_size > 0
                             && user.server_password.is_none()
                             && user.server_auth == ServerAuth::Password
+                            && !config.general.passthrough_auth()
                         {
                             warn!(
                                 r#"user "{}" (database "{}") does not have a password configured, PgDog cannot connect to the server to maintain "min_pool_size" of {}, setting it to 0"#,
@@ -160,17 +180,36 @@ impl Users {
     /// Remove user with the same name and database.
     ///
     /// Add new user in its place.
-    pub fn add_or_replace(&mut self, user: User) {
+    pub fn add_or_replace(&mut self, user: &User) {
         self.users
             .retain(|existing| !(existing.name == user.name && existing.database == user.database));
-        self.users.push(user);
+        self.users.push(user.clone());
     }
 
-    pub fn find(&self, user: &User) -> Option<User> {
+    pub fn find(&self, user: &PassthroughUser) -> Option<User> {
         self.users
             .iter()
             .find(|existing| existing.name == user.name && existing.database == user.database)
             .cloned()
+    }
+}
+
+/// User specified via passthrough authentication.
+#[derive(Debug, Clone)]
+pub struct PassthroughUser<'a> {
+    pub name: &'a str,
+    pub database: &'a str,
+    pub password: &'a str,
+}
+
+impl From<PassthroughUser<'_>> for User {
+    fn from(value: PassthroughUser) -> Self {
+        User {
+            name: value.name.to_string(),
+            password: Some(value.password.to_string()),
+            database: value.database.to_string(),
+            ..Default::default()
+        }
     }
 }
 
@@ -229,7 +268,7 @@ impl ServerAuth {
 }
 
 /// The kind of password configured on the user.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PasswordKind {
     Plain(String),
     Hashed(String),
@@ -268,7 +307,7 @@ impl Display for PasswordKind {
 #[derive(
     Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, Ord, PartialOrd, JsonSchema,
 )]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct User {
     /// User identity used for mTLS.
     pub identity: Option<String>,
@@ -349,6 +388,20 @@ pub struct User {
     /// current password from Vault and compares it to what the client
     /// provides instead of using a statically configured password.
     pub vault_path: Option<String>,
+    /// IAM role ARNs allowed to authenticate as this user via AWS STS client
+    /// authentication. Clients present a presigned STS GetCallerIdentity URL as
+    /// their password; the caller's role ARN must match one of these entries.
+    /// Entries must be the path-less role ARN exactly as it appears in
+    /// assumed-role ARNs (`arn:aws:iam::<account>:role/<Name>`); a
+    /// path-qualified entry (`role/some/path/<Name>`) can never match because
+    /// STS drops the path from assumed-role ARNs.
+    ///
+    /// **Note:** Requires `sts_server_id` to be set in the `[general]` section
+    /// of `pgdog.toml`.
+    ///
+    /// _Default:_ `[]` (STS client authentication disabled for this user)
+    #[serde(default)]
+    pub allowed_iam_arns: Vec<String>,
     /// Statement timeout.
     ///
     /// Sets the `statement_timeout` on all server connections at connection creation. This allows you to set a reasonable default for each user without modifying `postgresql.conf` or using `ALTER USER`.
@@ -417,9 +470,38 @@ pub struct User {
     ///
     #[serde(flatten, default)]
     pub role_config: RoleConfig,
+
+    /// Client auth type, overrides the same setting in [general].
+    pub auth_type: Option<AuthType>,
+
+    /// Read-write split algorithm to use for this user.
+    pub read_write_split: Option<ReadWriteSplit>,
+
+    /// Keys that no field of this struct recognized.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: UnknownFields,
+}
+
+impl WithUnknownFields for User {
+    fn unknown_fields(&self) -> impl Iterator<Item = String> + '_ {
+        self.unknown.unknown_fields()
+    }
 }
 
 impl User {
+    /// The user can't log in without a password: no passthrough auth,
+    /// external token or mTLS identity.
+    fn requires_password(&self, config: &Config) -> bool {
+        !config.general.passthrough_auth()
+            && self.identity.is_none()
+            && !self
+                .auth_type
+                .unwrap_or(config.general.auth_type)
+                .external_token()
+            && self.allowed_iam_arns.is_empty()
+    }
+
     fn password(&self) -> &str {
         if let Some(ref s) = self.password {
             s.as_str()
@@ -476,7 +558,7 @@ impl User {
 ///
 /// <https://docs.pgdog.dev/configuration/pgdog.toml/admin/>
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct Admin {
     /// Admin database name.
     ///
@@ -610,6 +692,21 @@ mod tests {
     }
 
     #[test]
+    fn test_requires_password_exempts_sts_users() {
+        let config = Config::default();
+        let mut user = User {
+            name: "app_service".into(),
+            database: "app_db".into(),
+            ..Default::default()
+        };
+        assert!(user.requires_password(&config));
+
+        // An STS-only user is fully configured and must not be warned about.
+        user.allowed_iam_arns = vec!["arn:aws:iam::123456789012:role/app-service-role".into()];
+        assert!(!user.requires_password(&config));
+    }
+
+    #[test]
     fn admin_password_is_stable_within_process() {
         assert_eq!(Admin::default().password, Admin::default().password);
         assert_eq!(Admin::password(), Admin::password());
@@ -634,7 +731,7 @@ password = "secret"
     fn test_add_or_replace_adds_new_user() {
         let mut users = Users::default();
         let user = User::new("alice", "pass", "db1");
-        users.add_or_replace(user.clone());
+        users.add_or_replace(&user);
 
         assert_eq!(users.users.len(), 1);
         assert_eq!(users.users[0], user);
@@ -643,8 +740,8 @@ password = "secret"
     #[test]
     fn test_add_or_replace_replaces_same_name_and_database() {
         let mut users = Users::default();
-        users.add_or_replace(User::new("alice", "old_pass", "db1"));
-        users.add_or_replace(User::new("alice", "new_pass", "db1"));
+        users.add_or_replace(&User::new("alice", "old_pass", "db1"));
+        users.add_or_replace(&User::new("alice", "new_pass", "db1"));
 
         assert_eq!(users.users.len(), 1);
         assert_eq!(users.users[0].password(), "new_pass");
@@ -653,8 +750,8 @@ password = "secret"
     #[test]
     fn test_add_or_replace_keeps_different_database() {
         let mut users = Users::default();
-        users.add_or_replace(User::new("alice", "pass1", "db1"));
-        users.add_or_replace(User::new("alice", "pass2", "db2"));
+        users.add_or_replace(&User::new("alice", "pass1", "db1"));
+        users.add_or_replace(&User::new("alice", "pass2", "db2"));
 
         assert_eq!(users.users.len(), 2);
     }
@@ -662,8 +759,8 @@ password = "secret"
     #[test]
     fn test_add_or_replace_keeps_different_name() {
         let mut users = Users::default();
-        users.add_or_replace(User::new("alice", "pass1", "db1"));
-        users.add_or_replace(User::new("bob", "pass2", "db1"));
+        users.add_or_replace(&User::new("alice", "pass1", "db1"));
+        users.add_or_replace(&User::new("bob", "pass2", "db1"));
 
         assert_eq!(users.users.len(), 2);
     }
@@ -671,9 +768,9 @@ password = "secret"
     #[test]
     fn test_add_or_replace_multiple_replaces() {
         let mut users = Users::default();
-        users.add_or_replace(User::new("alice", "pass1", "db1"));
-        users.add_or_replace(User::new("alice", "pass2", "db1"));
-        users.add_or_replace(User::new("alice", "pass3", "db1"));
+        users.add_or_replace(&User::new("alice", "pass1", "db1"));
+        users.add_or_replace(&User::new("alice", "pass2", "db1"));
+        users.add_or_replace(&User::new("alice", "pass3", "db1"));
 
         assert_eq!(users.users.len(), 1);
         assert_eq!(users.users[0].password(), "pass3");
@@ -682,12 +779,12 @@ password = "secret"
     #[test]
     fn test_add_or_replace_preserves_ordering_of_other_users() {
         let mut users = Users::default();
-        users.add_or_replace(User::new("alice", "pass1", "db1"));
-        users.add_or_replace(User::new("bob", "pass2", "db1"));
-        users.add_or_replace(User::new("charlie", "pass3", "db1"));
+        users.add_or_replace(&User::new("alice", "pass1", "db1"));
+        users.add_or_replace(&User::new("bob", "pass2", "db1"));
+        users.add_or_replace(&User::new("charlie", "pass3", "db1"));
 
         // Replace bob — alice stays, charlie stays, new bob appended at end
-        users.add_or_replace(User::new("bob", "new_pass", "db1"));
+        users.add_or_replace(&User::new("bob", "new_pass", "db1"));
 
         assert_eq!(users.users.len(), 3);
         assert_eq!(users.users[0].name, "alice");
@@ -700,9 +797,13 @@ password = "secret"
     fn test_find_returns_matching_user() {
         let mut users = Users::default();
         let alice = User::new("alice", "pass1", "db1");
-        users.add_or_replace(alice.clone());
+        users.add_or_replace(&alice);
 
-        let needle = User::new("alice", "", "db1");
+        let needle = PassthroughUser {
+            name: "alice",
+            database: "db1",
+            password: "",
+        };
         let found = users.find(&needle).unwrap();
         assert_eq!(found, alice);
     }
@@ -710,21 +811,33 @@ password = "secret"
     #[test]
     fn test_find_returns_none_when_no_match() {
         let users = Users::default();
-        let needle = User::new("alice", "", "db1");
+        let needle = PassthroughUser {
+            name: "alice",
+            database: "db1",
+            password: "",
+        };
         assert!(users.find(&needle).is_none());
     }
 
     #[test]
     fn test_find_matches_on_name_and_database() {
         let mut users = Users::default();
-        users.add_or_replace(User::new("alice", "pass1", "db1"));
-        users.add_or_replace(User::new("alice", "pass2", "db2"));
+        users.add_or_replace(&User::new("alice", "pass1", "db1"));
+        users.add_or_replace(&User::new("alice", "pass2", "db2"));
 
-        let needle = User::new("alice", "", "db2");
+        let needle = PassthroughUser {
+            name: "alice",
+            database: "db2",
+            password: "",
+        };
         let found = users.find(&needle).unwrap();
         assert_eq!(found.password(), "pass2");
 
-        let needle = User::new("bob", "", "db1");
+        let needle = PassthroughUser {
+            name: "bob",
+            database: "db1",
+            password: "",
+        };
         assert!(users.find(&needle).is_none());
     }
 
@@ -874,6 +987,25 @@ vault_refresh_percent = 60
     fn test_vault_static_is_external_identity() {
         assert!(ServerAuth::VaultStatic.is_external_identity());
         assert!(ServerAuth::VaultDynamic.is_external_identity());
+    }
+
+    #[test]
+    fn test_requires_password_uses_user_auth_type() {
+        let mut config = crate::Config::default();
+        let user = |auth_type| User {
+            name: "alice".into(),
+            database: "db".into(),
+            auth_type,
+            ..Default::default()
+        };
+
+        config.general.auth_type = AuthType::Scram;
+        assert!(user(None).requires_password(&config));
+        assert!(!user(Some(AuthType::ExternalToken)).requires_password(&config));
+
+        config.general.auth_type = AuthType::ExternalToken;
+        assert!(!user(None).requires_password(&config));
+        assert!(user(Some(AuthType::Scram)).requires_password(&config));
     }
 
     #[test]
